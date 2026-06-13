@@ -48,6 +48,19 @@ class DriftWatch:
         self.degenerate_rel = degenerate_rel
         self._dir = dict(DEFAULT_DIRECTION)
 
+    def _records(self):
+        """Parsed store records, tolerant of a torn trailing line (stop, don't crash every read)."""
+        if not self.store.exists():
+            return
+        for line in self.store.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except json.JSONDecodeError:
+                break
+
     def direction(self, signal: str, set_to: str | None = None) -> str:
         if set_to is not None:
             if set_to not in ("up", "down"):
@@ -56,17 +69,13 @@ class DriftWatch:
         if signal in self._dir:
             return self._dir[signal]
         # recover a persisted direction from the store (last one wins), else the default
-        if self.store.exists():
-            d = None
-            for line in self.store.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line:
-                    e = json.loads(line)
-                    if e["signal"] == signal and e.get("direction"):
-                        d = e["direction"]
-            if d:
-                self._dir[signal] = d
-                return d
+        d = None
+        for e in self._records():
+            if e.get("signal") == signal and e.get("direction"):
+                d = e["direction"]
+        if d:
+            self._dir[signal] = d
+            return d
         return DEFAULT_DIRECTION.get(signal, "up")
 
     def record(self, signal: str, value: float, *, ts=None, direction: str | None = None) -> dict:
@@ -75,7 +84,9 @@ class DriftWatch:
         v = float(value)
         if not math.isfinite(v):
             raise ValueError(f"value must be finite, got {value!r}")  # NaN/inf is broken data, not a signal
-        d = direction or self._dir.get(signal) or DEFAULT_DIRECTION.get(signal, "up")
+        # Resolve through direction() so a fresh process RECOVERS the persisted direction instead of
+        # silently writing "up" — otherwise a declared "down=worse" signal flips and reads backwards.
+        d = direction or self.direction(signal)
         self._dir[signal] = d
         # mark whether the direction is KNOWN (declared, or a built-in signal) vs assumed — so a
         # custom signal silently defaulting to "up" can be surfaced rather than read as fact.
@@ -89,28 +100,10 @@ class DriftWatch:
         """True iff this signal's direction was declared explicitly or is a built-in default."""
         if signal in DEFAULT_DIRECTION:
             return True
-        if not self.store.exists():
-            return False
-        for line in self.store.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                e = json.loads(line)
-                if e.get("signal") == signal and e.get("dir_explicit"):
-                    return True
-        return False
+        return any(e.get("signal") == signal and e.get("dir_explicit") for e in self._records())
 
     def _series(self, signal: str) -> list[float]:
-        if not self.store.exists():
-            return []
-        out = []
-        for line in self.store.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            e = json.loads(line)
-            if e["signal"] == signal:
-                out.append(float(e["value"]))
-        return out
+        return [float(e["value"]) for e in self._records() if e.get("signal") == signal]
 
     def assess(self, signal: str) -> dict:
         s = self._series(signal)
@@ -128,22 +121,19 @@ class DriftWatch:
         if n_base < self.min_baseline or n_rec == 0:
             return _out("unknown", "not enough baseline yet")
         bm = sum(base) / n_base
-        sd = math.sqrt(sum((x - bm) ** 2 for x in base) / (n_base - 1)) if n_base > 1 else 0.0
         rm = sum(recent) / n_rec
         delta = rm - bm
         degrade = delta if d == "up" else -delta           # positive = worse
         b4, r4, d4 = round(bm, 4), round(rm, 4), round(delta, 4)
-        # Degenerate baseline (≈0 variance): identical readings carry NO information about the
-        # metric's natural spread, so a non-trivial move CANNOT be standardized. Honest answer is
-        # "unknown" — never a false-RED (any move looks infinitely significant) and never a silent
-        # OK that masks a real low-variance drift. A genuinely tight-but-nonzero process (real sd)
-        # is NOT degenerate and gets a real z below, so a small sustained drop there still fires.
-        if sd <= 1e-12:
-            # Degenerate baseline: no variance to standardize against. Still be useful AND honest —
-            # a move in the GOOD direction (or none) is ok; a move LARGE relative to a pinned level
-            # is very likely real drift; a SMALL move is genuinely ambiguous (unknown); and a level
-            # of ~0 has no scale at all, so nothing can be judged.
-            if degrade <= 1e-12:
+        # Degenerate baseline = all readings IDENTICAL — tested by equality, NOT an sd threshold, so a
+        # genuinely tiny-but-real sd is not mistaken for degenerate and masked. Identical readings
+        # carry no variance info, so a move can't be standardized. Be useful AND honest: a move in the
+        # good direction (or none) is ok; a move large relative to a pinned level is likely real drift
+        # (flagged by relative magnitude); a small move is ambiguous (unknown); a ~zero level has no
+        # scale at all.
+        if max(base) == min(base):
+            noise = 1e-12 * max(abs(bm), abs(rm))   # scale-relative float-rounding tolerance for "no move"
+            if degrade <= noise:                     # improved, flat, or within float noise → ok
                 return _out("ok", "", bm=b4, rm=r4, delta=d4, z=0.0, confident=True)
             if abs(bm) <= 1e-9:
                 return _out("unknown", "degenerate baseline at ~zero level — no scale to judge Δ",
@@ -155,22 +145,24 @@ class DriftWatch:
                             confident=True)
             return _out("unknown", f"degenerate baseline; Δ is only {rel:.0%} of level — too small to "
                         "distinguish from noise without spread", bm=b4, rm=r4, delta=d4)
-        z = degrade / (sd / math.sqrt(n_rec))
+        # Real (nonzero) variance. Guard the sum-of-squares against OverflowError on huge finite
+        # values (x**2 raises rather than returning inf, before any isfinite check can run).
+        try:
+            sd = math.sqrt(sum((x - bm) ** 2 for x in base) / (n_base - 1))
+            z = degrade / (sd / math.sqrt(n_rec))
+        except OverflowError:
+            return _out("unknown", "non-finite statistic (overflow on a huge value)", bm=b4, rm=r4, delta=d4)
         if not math.isfinite(z):
             return _out("unknown", "non-finite statistic", bm=b4, rm=r4, delta=d4)
         level = "red" if z >= self.red_z else ("amber" if z >= self.amber_z else "ok")
         return _out(level, "", bm=b4, rm=r4, delta=d4, z=round(z, 2), confident=True)
 
     def signals(self) -> list[str]:
-        if not self.store.exists():
-            return []
         seen: list[str] = []
-        for line in self.store.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                sg = json.loads(line)["signal"]
-                if sg not in seen:
-                    seen.append(sg)
+        for e in self._records():
+            sg = e.get("signal")
+            if sg and sg not in seen:
+                seen.append(sg)
         return seen
 
     def beacons(self) -> list[dict]:
