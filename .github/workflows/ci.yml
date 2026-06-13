@@ -1,0 +1,29 @@
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Unit tests
+        run: pytest -q
+      - name: Worked example — a degrading signal beacons RED (with a real baseline)
+        run: |
+          S=/tmp/dw.jsonl
+          for i in $(seq 1 24); do drift-watch --store $S record --signal rework_rate --value 0.10; done
+          for i in $(seq 1 6);  do drift-watch --store $S record --signal rework_rate --value 0.40; done
+          out=$(drift-watch --store $S report || true)
+          echo "$out"
+          echo "$out" | grep -q "RED" && echo "drift correctly flagged RED" || { echo "expected RED beacon"; exit 1; }
