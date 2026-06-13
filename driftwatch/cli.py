@@ -16,12 +16,15 @@ DOT = {"red": "●", "amber": "●", "ok": "●", "unknown": "○"}
 
 
 def _line(b: dict) -> str:
+    assumed = "  [dir=↑ assumed — set --direction]" if b.get("direction_assumed") else ""
     if not b["confident"]:
-        return f"  ○ {b['signal']:<18} {b['reason']} (n_baseline={b['n_baseline']})"
+        d = f" (Δ{b['delta']:+})" if b.get("delta") is not None else ""
+        return f"  ○ {b['signal']:<18} {b['reason']}{d} (n_baseline={b['n_baseline']}){assumed}"
     arrow = "↑" if b["direction"] == "up" else "↓"
+    ztxt = f"z={b['z']}" if b.get("z") is not None else (b.get("reason") or "degenerate")
     return (f"  {DOT[b['level']]} {b['signal']:<18} {b['level'].upper():<7} "
             f"base={b['baseline_mean']} → recent={b['recent_mean']} "
-            f"(Δ{b['delta']:+}, z={b['z']}, worse={arrow})")
+            f"(Δ{b['delta']:+}, {ztxt}, worse={arrow}){assumed}")
 
 
 def format_report(dw: DriftWatch) -> str:

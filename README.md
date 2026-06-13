@@ -31,6 +31,12 @@ The recent `recent_n` points vs the preceding `baseline_n`: a z-score on the rec
 *bad* direction. `≥ amber_z` → amber, `≥ red_z` → red. Improvement never alarms. Every beacon
 shows its baseline, recent, delta, and z — explainable, re-derivable from the store.
 
+When the baseline has **zero variance** (a pinned/discretized metric) a z-test is undefined, so a
+worsening move ≥ `degenerate_rel` (default 10%) of the level is flagged by *relative magnitude*
+(the beacon says so), a smaller move is honestly `unknown`, and a ~zero level — having no scale —
+is `unknown`. Non-finite values (`NaN`/`inf` from a broken upstream) are rejected at `record()`,
+never silently scored as calm.
+
 ## Why it's *ours* (best-in-class on trust)
 - **Honest by construction** — `unknown` until a real baseline exists; it does not manufacture an
   alarm (or a calm) from noise. (Your Lighthouse-beacon discipline, at org scale.)
@@ -42,5 +48,10 @@ shows its baseline, recent, delta, and z — explainable, re-derivable from the 
 - It watches signals **you** define and feed — it doesn't invent quality metrics for your domain.
 - Drift ≠ cause: a red beacon says *quality moved*, not *the AI did it*. It's an alert to look, not a verdict.
 - z-thresholds are a policy choice (`--amber-z` / `--red-z` in the SDK); defaults are defensible, not universal.
+- A **custom** signal with no declared direction defaults to "up=worse" but the beacon **flags it
+  as assumed** — declare `--direction` so a "down=worse" metric isn't read backwards.
+- The statistic is a **mean-based z-test**: a single outlier in a short recent window moves it, and
+  significance scales with `recent_n` (more samples of a real shift → higher z). It's a tripwire to
+  prompt a look, not a robust estimator — pair it with the raw delta it shows.
 
 Part of the [StellarRequiem](https://github.com/StellarRequiem) oversight-layer tools. Code MIT.
